@@ -6,14 +6,14 @@ using Newtonsoft.Json;
 using static System.Environment;
 
 
-namespace SpaceTracker
+namespace NeoCollab
 {
     internal static class MethodLogger
     {
         private static readonly object _logLock = new object();
         private static readonly string _logDir = Path.Combine(
             GetFolderPath(Environment.SpecialFolder.ApplicationData),
-            "SpaceTracker",
+            "NeoCollab",
             "log");
         private static readonly string _logPath =
        Path.Combine(_logDir, nameof(MethodLogger) + ".log");

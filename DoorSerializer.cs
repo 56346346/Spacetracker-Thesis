@@ -4,9 +4,9 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Runtime.Versioning;
 
-using static SpaceTracker.ParameterUtils;
+using static NeoCollab.ParameterUtils;
 
-namespace SpaceTracker;
+namespace NeoCollab;
 
 [SupportedOSPlatform("windows")]
 public static class DoorSerializer

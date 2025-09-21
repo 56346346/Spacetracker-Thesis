@@ -2,7 +2,7 @@ using Autodesk.Revit.Attributes;
 using Autodesk.Revit.DB;
 using Autodesk.Revit.UI;
 
-namespace SpaceTracker
+namespace NeoCollab
 {
     [Transaction(TransactionMode.Manual)]
     [Regeneration(RegenerationOption.Manual)]
@@ -18,7 +18,7 @@ namespace SpaceTracker
                 "Consistency Check: Prüft die Konsistenz zwischen Modell und Datenbank.\n\n" +
                 "DEBUG: Cleanup invalid ChangeLog entries? (Click Yes to run cleanup)";
 
-            var result = Autodesk.Revit.UI.TaskDialog.Show("SpaceTracker Info", infoText, 
+            var result = Autodesk.Revit.UI.TaskDialog.Show("NeoCollab Info", infoText, 
                 Autodesk.Revit.UI.TaskDialogCommonButtons.Yes | Autodesk.Revit.UI.TaskDialogCommonButtons.No);
             
             if (result == Autodesk.Revit.UI.TaskDialogResult.Yes)

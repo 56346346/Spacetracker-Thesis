@@ -1,6 +1,6 @@
 using System.Runtime.Versioning;
 
-namespace SpaceTracker;
+namespace NeoCollab;
 
 [SupportedOSPlatform("windows")]
 public record PipeNode(

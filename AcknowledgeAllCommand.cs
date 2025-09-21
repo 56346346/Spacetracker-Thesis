@@ -5,7 +5,7 @@ using System;
 using System.Threading.Tasks;
 using Neo4j.Driver;
 
-namespace SpaceTracker
+namespace NeoCollab
 {
     [Transaction(TransactionMode.Manual)]
     [Regeneration(RegenerationOption.Manual)]
@@ -30,13 +30,13 @@ namespace SpaceTracker
                     
                     Logger.LogToFile("AcknowledgeAll completed successfully", "sync.log");
                     
-                    Autodesk.Revit.UI.TaskDialog.Show("SpaceTracker", 
+                    Autodesk.Revit.UI.TaskDialog.Show("NeoCollab", 
                         "Alle ChangeLog-Einträge von ALLEN Sessions wurden erfolgreich als acknowledged markiert.\nÜberprüfen Sie sync.log für Details.");
                 }
                 catch (Exception ex)
                 {
                     Logger.LogCrash("AcknowledgeAllCommand execution failed", ex);
-                    Autodesk.Revit.UI.TaskDialog.Show("SpaceTracker Fehler", 
+                    Autodesk.Revit.UI.TaskDialog.Show("NeoCollab Fehler", 
                         $"Fehler beim Acknowledge All: {ex.Message}\nÜberprüfen Sie die Log-Dateien für Details.");
                     return Result.Failed;
                 }

@@ -3,7 +3,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Neo4j.Driver;
 
-namespace SpaceTracker
+namespace NeoCollab
 {
     /// <summary>
     /// Event-based change notification system that listens for ChangeLog updates in Neo4j
@@ -29,33 +29,6 @@ namespace SpaceTracker
             
             // Start background notification listener
             _notificationTask = Task.Run(ListenForChangeLogNotifications, _cancellationTokenSource.Token);
-        }
-
-        /// <summary>
-        /// DEPRECATED: Use Neo4jConnector.CreateChangeLogEntryWithRelationshipsAsync instead
-        /// </summary>
-        public async Task CreateChangeLogWithNotificationAsync(int elementId, string operation, string sourceSessionId, string targetSessionId)
-        {
-            try
-            {
-                Logger.LogToFile($"NEO4J CHANGE NOTIFY: Redirecting to central ChangeLog method for element {elementId}, operation {operation}, from {sourceSessionId} to {targetSessionId}", "sync.log");
-                
-                // Use the central method instead
-                var connector = new Neo4jConnector(null); // Use null logger 
-                await connector.CreateChangeLogEntryWithRelationshipsAsync(elementId, operation, sourceSessionId);
-                connector.Dispose();
-                
-                Logger.LogToFile($"NEO4J CHANGE NOTIFY SUCCESS: Created ChangeLog via central method, triggering immediate notification for target session {targetSessionId}", "sync.log");
-                
-                // Trigger immediate notification instead of waiting for poll
-                OnChangeLogCreated(targetSessionId);
-            }
-            catch (Exception ex)
-            {
-                Logger.LogToFile($"NEO4J CHANGE NOTIFY ERROR: Failed to create ChangeLog entry: {ex.Message}", "sync.log");
-                Logger.LogCrash("Neo4jChangeNotifier CreateChangeLogWithNotification error", ex);
-                throw;
-            }
         }
 
         /// <summary>
@@ -95,6 +68,8 @@ namespace SpaceTracker
 
         /// <summary>
         /// Checks for very recent ChangeLog entries and triggers notifications
+        /// CRITICAL FIX: Look for ChangeLogs targeting the current session (not from other sessions)
+        /// ENHANCED: Only trigger on CREATE operations, not on acknowledgment updates
         /// </summary>
         private async Task CheckForRecentChangeLogsAsync()
         {
@@ -103,12 +78,14 @@ namespace SpaceTracker
                 string currentSessionId = CommandManager.Instance.SessionId;
                 var recentThreshold = DateTime.UtcNow.AddSeconds(-2); // Last 2 seconds only
                 
+                // CRITICAL FIX: Only look for NEW unacknowledged ChangeLog entries
+                // Exclude recently acknowledged entries to prevent redundant pull triggers
                 const string cypher = @"
                     MATCH (c:ChangeLog)
-                    WHERE c.sessionId <> $currentSessionId 
+                    WHERE c.sessionId = $currentSessionId 
                       AND c.acknowledged = false
                       AND c.timestamp > datetime($recentThreshold)
-                    RETURN DISTINCT c.sessionId as sourceSessionId, count(c) as changeCount";
+                    RETURN count(c) as changeCount";
 
                 await using var session = _driver.AsyncSession();
                 var result = await session.RunAsync(cypher, new { 
@@ -118,12 +95,11 @@ namespace SpaceTracker
                 
                 await foreach (var record in result)
                 {
-                    var sourceSessionId = record["sourceSessionId"]?.As<string>();
                     var changeCount = record["changeCount"]?.As<long>() ?? 0;
                     
-                    if (!string.IsNullOrEmpty(sourceSessionId) && changeCount > 0)
+                    if (changeCount > 0)
                     {
-                        Logger.LogToFile($"NEO4J CHANGE LISTENER: Detected {changeCount} recent changes from session {sourceSessionId}, triggering notification", "sync.log");
+                        Logger.LogToFile($"NEO4J CHANGE LISTENER: Detected {changeCount} recent UNACKNOWLEDGED changes FOR session {currentSessionId}, triggering pull notification", "sync.log");
                         OnChangeLogCreated(currentSessionId);
                     }
                 }

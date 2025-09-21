@@ -8,7 +8,7 @@ using Autodesk.Revit.DB;
 using Autodesk.Revit.DB.Plumbing;
 using Autodesk.Revit.DB.Events;
 using System.IO;
-using SpaceTracker;
+using NeoCollab;
 using System.Text.RegularExpressions;
 using System.Collections.Concurrent;
 using Microsoft.Extensions.Logging;
@@ -16,7 +16,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 using static System.Environment;
 
 
-namespace SpaceTracker
+namespace NeoCollab
 {
     public interface INeo4jConnector
     {
@@ -28,7 +28,7 @@ namespace SpaceTracker
     {
         private static readonly string _logDir =
             Path.Combine(GetFolderPath(Environment.SpecialFolder.ApplicationData),
-            "SpaceTracker", "log");
+            "NeoCollab", "log");
         private static readonly string _logPath =
             Path.Combine(_logDir, nameof(Neo4jConnector) + ".log");
         private static void LogMethodCall(string methodName, Dictionary<string, object?> parameters)
@@ -43,7 +43,7 @@ namespace SpaceTracker
         public IDriver Driver => _driver;
         private readonly string _cypherFilePath = Path.Combine(
     Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-    "SpaceTracker",
+    "NeoCollab",
     "neo4j_cypher.txt"
 );
         // Stellt die Verbindung zu Neo4j her. Die Zugangsdaten können optional
@@ -176,7 +176,12 @@ namespace SpaceTracker
                         Logger.LogCrash("PushChangesAsync", ex);
                         throw;
                     }
-                    // 4.2) Änderungstyp bestimmen (Insert/Modify/Delete)
+                    // 4.2) CRITICAL FIX: DISABLE automatic ChangeLog creation in RunWriteQueryAsync
+                    // This was causing self-pull problems where sessions pulled their own ChangeLog entries
+                    // ChangeLog creation is now ONLY handled by SpaceExtractor.CreateChangeLogForElement for cross-session sync
+                    Logger.LogToFile($"PUSH COMMAND {commandIndex} CHANGLOG SKIP: Automatic ChangeLog creation disabled to prevent self-pull conflicts", "sync.log");
+                    
+                    /* DISABLED AUTOMATIC CHANGELOG CREATION - CAUSES SELF-PULL BUGS
                     string changeType;
                     if (cmd.Contains("DELETE", StringComparison.OrdinalIgnoreCase))
                         changeType = "Delete";
@@ -188,6 +193,7 @@ namespace SpaceTracker
                     // 4.3) Alle ElementIds extrahieren (es können mehrere pro Command sein)
                     var matches = idRegex.Matches(cmd);
                     var elementIds = new List<long>();
+                    /* DISABLED AUTOMATIC CHANGELOG CREATION - CAUSES SELF-PULL BUGS
                     
                     foreach (Match match in matches)
                     {
@@ -242,6 +248,8 @@ namespace SpaceTracker
                             // }
                         }
                     }
+                    
+                    END OF DISABLED AUTOMATIC CHANGELOG CREATION */
                 }
 
                 // 5) Create missing GOT_CHANGED relationships for newly created elements
@@ -505,9 +513,12 @@ RETURN id(cl) as changeId,
         private async Task CreateMissingGotChangedRelationshipsAsync(IAsyncTransaction tx, string sessionId)
         {
             const string cypher = @"
-// Find ChangeLogs without GOT_CHANGED relationships in this session
-MATCH (s:Session {id: $session})-[:HAS_LOG]->(cl:ChangeLog)
-WHERE NOT EXISTS((cl)-[:GOT_CHANGED]->())
+// Find recent ChangeLogs without GOT_CHANGED relationships (within last 5 minutes)
+// Skip those already marked as deleteProcessed
+MATCH (cl:ChangeLog)
+WHERE NOT EXISTS((cl)-[:GOT_CHANGED]->()) 
+  AND cl.timestamp > datetime() - duration('PT5M')
+  AND cl.deleteProcessed IS NULL
 
 // For each ChangeLog, find the corresponding element and create relationship
 WITH cl
@@ -526,6 +537,12 @@ FOREACH (elem IN CASE WHEN pipe IS NOT NULL THEN [pipe] ELSE [] END | MERGE (cl)
 FOREACH (elem IN CASE WHEN space IS NOT NULL THEN [space] ELSE [] END | MERGE (cl)-[:GOT_CHANGED]->(elem))
 FOREACH (elem IN CASE WHEN level IS NOT NULL THEN [level] ELSE [] END | MERGE (cl)-[:GOT_CHANGED]->(elem))
 FOREACH (elem IN CASE WHEN building IS NOT NULL THEN [building] ELSE [] END | MERGE (cl)-[:GOT_CHANGED]->(elem))
+
+// For Delete operations where element no longer exists, mark as processed to prevent retry
+WITH cl, wall, door, pipe, space, level, building
+FOREACH (ignored IN CASE WHEN cl.type = 'Delete' AND wall IS NULL AND door IS NULL AND pipe IS NULL AND space IS NULL AND level IS NULL AND building IS NULL THEN [1] ELSE [] END |
+  SET cl.deleteProcessed = true
+)
 
 RETURN count(cl) as processedChangeLogs, 
        count(wall) as wallsLinked,
@@ -560,7 +577,11 @@ RETURN count(cl) as processedChangeLogs,
             }
         }
 
-        public async Task CreateChangeLogEntryWithRelationshipsAsync(long elementId, string operation, string sessionId)
+        /// <summary>
+        /// CENTRAL AND ONLY METHOD: Creates a ChangeLog entry with proper HAS_LOG and GOT_CHANGED relationships
+        /// This is the ONLY method that should be used for creating ChangeLog entries
+        /// </summary>
+        public async Task CreateChangeLogEntryWithRelationshipsAsync(long elementId, string operation, string targetSessionId)
         {
             // Skip invalid elementIds
             if (elementId <= 0)
@@ -568,6 +589,12 @@ RETURN count(cl) as processedChangeLogs,
                 Logger.LogToFile($"SKIPPING ChangeLog creation for invalid elementId: {elementId}", "sync.log");
                 return;
             }
+
+            // CRITICAL FIX: originalSession is the CURRENT session that is making the change (not from Neo4j)
+            // When Session A builds/modifies an element, Session A IS the original session for that change
+            string originalSessionId = CommandManager.Instance.SessionId;
+            
+            Logger.LogToFile($"CHANGELOG CREATION: Starting for elementId {elementId}, operation {operation}, targetSession {targetSessionId}, originalSession {originalSessionId}", "sync.log");
 
             const string cypher = @"
 // First check if the element actually exists in the database
@@ -578,22 +605,22 @@ OPTIONAL MATCH (space:ProvisionalSpace) WHERE space.elementId = $eid OR space.el
 OPTIONAL MATCH (level:Level) WHERE level.elementId = $eid OR level.elementId = toString($eid)
 OPTIONAL MATCH (building:Building) WHERE building.elementId = $eid OR building.elementId = toString($eid)
 
-WITH wall, door, pipe, space, level, building
-WHERE wall IS NOT NULL OR door IS NOT NULL OR pipe IS NOT NULL OR space IS NOT NULL OR level IS NOT NULL OR building IS NOT NULL
-
-// Only create ChangeLog if element exists
-MERGE (s:Session { id: $session })
+// CRITICAL FIX: ALWAYS create ChangeLog, regardless of element existence
+MERGE (targetSession:Session { id: $targetSession })
 CREATE (cl:ChangeLog {
-    sessionId: $session,
-    user: $session,
+    sessionId: $targetSession,
+    targetSessionId: $targetSession,
+    originalSessionId: $originalSession,
+    user: $originalSession,
     timestamp: datetime(),
     type: $type,
     elementId: $eid,
-    acknowledged: false
+    acknowledged: false,
+    op: $type
 })
-MERGE (s)-[:HAS_LOG]->(cl)
+MERGE (targetSession)-[:HAS_LOG]->(cl)
 
-// Create GOT_CHANGED relationships
+// Create GOT_CHANGED relationships for existing elements
 WITH cl, wall, door, pipe, space, level, building
 FOREACH (elem IN CASE WHEN wall IS NOT NULL THEN [wall] ELSE [] END | MERGE (cl)-[:GOT_CHANGED]->(elem))
 FOREACH (elem IN CASE WHEN door IS NOT NULL THEN [door] ELSE [] END | MERGE (cl)-[:GOT_CHANGED]->(elem))
@@ -602,7 +629,15 @@ FOREACH (elem IN CASE WHEN space IS NOT NULL THEN [space] ELSE [] END | MERGE (c
 FOREACH (elem IN CASE WHEN level IS NOT NULL THEN [level] ELSE [] END | MERGE (cl)-[:GOT_CHANGED]->(elem))
 FOREACH (elem IN CASE WHEN building IS NOT NULL THEN [building] ELSE [] END | MERGE (cl)-[:GOT_CHANGED]->(elem))
 
+// For Delete operations where element no longer exists, mark as processed
+WITH cl, wall, door, pipe, space, level, building
+FOREACH (ignored IN CASE WHEN $type = 'Delete' AND wall IS NULL AND door IS NULL AND pipe IS NULL AND space IS NULL AND level IS NULL AND building IS NULL THEN [1] ELSE [] END |
+  SET cl.deleteProcessed = true
+)
+
 RETURN id(cl) as changeId, 
+       $targetSession as targetSession,
+       $originalSession as originalSession,
        CASE WHEN wall IS NOT NULL THEN 'Wall' ELSE null END as wall_found,
        CASE WHEN door IS NOT NULL THEN 'Door' ELSE null END as door_found,
        CASE WHEN pipe IS NOT NULL THEN 'Pipe' ELSE null END as pipe_found,
@@ -613,28 +648,29 @@ RETURN id(cl) as changeId,
             try
             {
                 await using var session = _driver.AsyncSession();
-                var result = await session.RunAsync(cypher, new { session = sessionId, type = operation, eid = elementId });
+                var result = await session.RunAsync(cypher, new { 
+                    targetSession = targetSessionId, 
+                    originalSession = originalSessionId, 
+                    type = operation, 
+                    eid = elementId 
+                });
                 
-                if (await result.FetchAsync())
-                {
-                    var record = result.Current;
-                    var changeId = record["changeId"].As<int>();
-                    var wallFound = record["wall_found"]?.ToString();
-                    var doorFound = record["door_found"]?.ToString();
-                    var pipeFound = record["pipe_found"]?.ToString();
-                    var spaceFound = record["space_found"]?.ToString();
-                    var levelFound = record["level_found"]?.ToString();
-                    var buildingFound = record["building_found"]?.ToString();
-                    
-                    var elementTypes = new[] { wallFound, doorFound, pipeFound, spaceFound, levelFound, buildingFound }.Where(t => t != null).ToArray();
-                    var foundElements = elementTypes.Any() ? string.Join(", ", elementTypes) : "NONE";
-                    
-                    Logger.LogToFile($"CHANGELOG CREATION SUCCESS for elementId {elementId}, operation {operation}", "sync.log");
-                }
-                else
-                {
-                    Logger.LogToFile($"CHANGELOG SKIPPED: No element found for elementId {elementId} ({operation})", "sync.log");
-                }
+                // CRITICAL: Cypher should ALWAYS return a result since we CREATE the ChangeLog
+                var record = await result.SingleAsync();
+                var changeId = record["changeId"].As<int>();
+                var targetSession = record["targetSession"].As<string>();
+                var originalSession = record["originalSession"].As<string>();
+                var wallFound = record["wall_found"]?.ToString();
+                var doorFound = record["door_found"]?.ToString();
+                var pipeFound = record["pipe_found"]?.ToString();
+                var spaceFound = record["space_found"]?.ToString();
+                var levelFound = record["level_found"]?.ToString();
+                var buildingFound = record["building_found"]?.ToString();
+                
+                var elementTypes = new[] { wallFound, doorFound, pipeFound, spaceFound, levelFound, buildingFound }.Where(t => t != null).ToArray();
+                var foundElements = elementTypes.Any() ? string.Join(", ", elementTypes) : "NEW_ELEMENT";
+                
+                Logger.LogToFile($"CHANGELOG CREATION SUCCESS: ChangeLog {changeId} created for elementId {elementId} ({operation}) - targetSession: {targetSession}, originalSession: {originalSession}, elements: {foundElements}", "sync.log");
             }
             catch (Exception ex)
             {
@@ -844,26 +880,28 @@ RETURN ps";
                 // Step 1: Auto-acknowledge architectural element ChangeLog entries from other sessions
                 await AcknowledgeNonBuildingElementChangeLogsAsync(sessionId).ConfigureAwait(false);
 
-                // Step 2: Get all unacknowledged ChangeLog entries from other sessions
+                // Step 2: Get all unacknowledged ChangeLog entries FOR current session (by targetSessionId)
                 const string debugQuery = @"
                     MATCH (c:ChangeLog)
-                    WHERE c.acknowledged = false AND c.sessionId <> $sessionId
-                    RETURN c.acknowledged as acknowledged, c.sessionId as sessionId, c.type as type, c.elementId as elementId
+                    WHERE c.acknowledged = false AND c.targetSessionId = $sessionId
+                    RETURN c.acknowledged as acknowledged, c.sessionId as sessionId, c.targetSessionId as targetSessionId, c.originalSessionId as originalSessionId, c.type as type, c.elementId as elementId
                     LIMIT 20";
                 
                 var debugResult = await RunQueryAsync(debugQuery, new { sessionId }, record =>
                 {
                     var acknowledged = record["acknowledged"]?.As<bool>() ?? true;
                     var changeSessionId = record["sessionId"]?.As<string>() ?? "null";
+                    var targetSessionId = record["targetSessionId"]?.As<string>() ?? "null";
+                    var originalSessionId = record["originalSessionId"]?.As<string>() ?? "null";
                     var type = record["type"]?.As<string>() ?? "null";
                     var elementId = record["elementId"]?.As<long>() ?? -1;
-                    return new { acknowledged, changeSessionId, type, elementId };
+                    return new { acknowledged, changeSessionId, targetSessionId, originalSessionId, type, elementId };
                 }).ConfigureAwait(false);
                 
-                Logger.LogToFile($"Debug: Found {debugResult.Count} unacknowledged ChangeLog entries from other sessions:", "sync.log");
+                Logger.LogToFile($"Debug: Found {debugResult.Count} unacknowledged ChangeLog entries FOR current targetSession:", "sync.log");
                 foreach (var entry in debugResult)
                 {
-                    Logger.LogToFile($"  - sessionId:{entry.changeSessionId}, type:{entry.type}, elementId:{entry.elementId}", "sync.log");
+                    Logger.LogToFile($"  - sessionId:{entry.changeSessionId}, targetSession:{entry.targetSessionId}, originalSession:{entry.originalSessionId}, type:{entry.type}, elementId:{entry.elementId}", "sync.log");
                 }
 
                 // CRITICAL DEBUG: Check if Pipe/ProvisionalSpace nodes exist with the ChangeLog elementIds
@@ -943,10 +981,10 @@ RETURN ps";
                 }
 
                 // Step 3: Get Wall, Door, Pipe, and ProvisionalSpace ChangeLog entries 
-                // CRITICAL FIX: Include Delete operations even when nodes no longer exist
+                // ENHANCED SCHEMA: Get ChangeLog entries BY targetSessionId for current session
                 const string cypher = @"
                     MATCH (c:ChangeLog)
-                    WHERE c.acknowledged = false AND c.sessionId <> $sessionId
+                    WHERE c.acknowledged = false AND c.targetSessionId = $sessionId
                     OPTIONAL MATCH (w:Wall) WHERE w.elementId = c.elementId
                     OPTIONAL MATCH (d:Door) WHERE d.elementId = c.elementId  
                     OPTIONAL MATCH (p:Pipe) WHERE p.elementId = c.elementId
@@ -954,6 +992,7 @@ RETURN ps";
                     WITH c, w, d, p, ps
                     WHERE w IS NOT NULL OR d IS NOT NULL OR p IS NOT NULL OR ps IS NOT NULL OR c.type = 'Delete'
                     RETURN id(c) AS changeId, c.type AS op, c.elementId AS elementId, 
+                           c.targetSessionId AS targetSessionId, c.originalSessionId AS originalSessionId,
                            w AS wall, d AS door, p AS pipe, ps AS provisionalSpace
                     ORDER BY c.timestamp ASC";
 
@@ -962,6 +1001,10 @@ RETURN ps";
                     var changeId = record["changeId"].As<int>();
                     var op = record["op"].As<string>();
                     var elementId = record["elementId"].As<long>();
+                    var targetSessionId = record["targetSessionId"].As<string>();
+                    var originalSessionId = record["originalSessionId"].As<string>();
+                    
+                    Logger.LogToFile($"PENDING CHANGELOG: ID {changeId}, elementId {elementId}, operation {op}, targetSession {targetSessionId}, originalSession {originalSessionId}", "sync.log");
                     
                     Dictionary<string, object> elementProperties = new Dictionary<string, object>();
                     
@@ -1030,10 +1073,14 @@ RETURN ps";
                     // Ensure elementId is always present and correct
                     elementProperties["elementId"] = elementId;
                     
+                    // ENHANCED SCHEMA: Add session attribution to element properties
+                    elementProperties["__targetSessionId__"] = targetSessionId;
+                    elementProperties["__originalSessionId__"] = originalSessionId;
+                    
                     return (changeId, op, elementProperties);
                 }).ConfigureAwait(false);
 
-                Logger.LogToFile($"Retrieved {result.Count} pending ChangeLog entries (Wall/Door/Pipe/ProvisionalSpace) for session {sessionId}", "sync.log");
+                Logger.LogToFile($"Retrieved {result.Count} pending ChangeLog entries (Wall/Door/Pipe/ProvisionalSpace) for targetSession {sessionId}", "sync.log");
                 return result;
             }
             catch (Exception ex)
@@ -1059,7 +1106,7 @@ RETURN ps";
                 /*
                 const string cypher = @"
                     MATCH (c:ChangeLog)
-                    WHERE c.acknowledged = false AND c.sessionId <> $sessionId
+                    WHERE c.acknowledged = false AND c.sessionId = $sessionId
                     OPTIONAL MATCH (w:Wall) WHERE w.elementId = c.elementId
                     OPTIONAL MATCH (d:Door) WHERE d.elementId = c.elementId  
                     OPTIONAL MATCH (p:Pipe) WHERE p.elementId = c.elementId
@@ -1727,6 +1774,116 @@ RETURN count(cl) as orphaned_count";
             {
                 Logger.LogCrash("Failed to repair missing GOT_CHANGED relationships", ex);
                 throw;
+            }
+        }
+
+        /// <summary>
+        /// Gets all active session IDs from Neo4j database.
+        /// This is essential for multi-instance synchronization to find sessions across different Revit instances.
+        /// </summary>
+        public async Task<List<string>> GetAllActiveSessionsAsync()
+        {
+            try
+            {
+                Logger.LogToFile("SESSIONS QUERY: Getting all active sessions from Neo4j", "sync.log");
+                
+                const string query = @"MATCH (s:Session) 
+                                     WHERE s.status = 'active' OR s.status IS NULL
+                                     RETURN s.id AS sessionId 
+                                     ORDER BY s.id";
+                
+                var records = await RunReadQueryAsync(query).ConfigureAwait(false);
+                var sessions = records.Select(r => r["sessionId"].As<string>()).ToList();
+                
+                Logger.LogToFile($"SESSIONS QUERY: Found {sessions.Count} active sessions: [{string.Join(", ", sessions)}]", "sync.log");
+                return sessions;
+            }
+            catch (Exception ex)
+            {
+                Logger.LogCrash("GetAllActiveSessionsAsync failed", ex);
+                return new List<string>(); // Return empty list on error
+            }
+        }
+
+        /// <summary>
+        /// Creates a Session node in Neo4j immediately when Revit starts, without requiring any changes.
+        /// This ensures sessions are available for ChangeLog targeting from the beginning.
+        /// </summary>
+        public async Task CreateSessionNodeAsync(string sessionId)
+        {
+            try
+            {
+                Logger.LogToFile($"SESSION CREATION: Creating Session node for {sessionId} in Neo4j at startup", "sync.log");
+                
+                var initTime = DateTime.UtcNow.ToString("o");
+                
+                const string query = @"
+                    MERGE (s:Session { id: $sessionId })
+                    SET s.created = CASE WHEN s.created IS NULL THEN datetime($time) ELSE s.created END,
+                        s.lastSync = datetime($time),
+                        s.lastUpdate = datetime($time),
+                        s.status = 'active'
+                    RETURN s.id AS sessionId";
+                
+                var session = _driver.AsyncSession();
+                try
+                {
+                    var result = await session.RunAsync(query, new { 
+                        sessionId = sessionId, 
+                        time = initTime 
+                    }).ConfigureAwait(false);
+                    
+                    var record = await result.SingleAsync().ConfigureAwait(false);
+                    var createdSessionId = record["sessionId"].As<string>();
+                    
+                    Logger.LogToFile($"SESSION CREATION SUCCESS: Session node created for {createdSessionId}", "sync.log");
+                }
+                finally
+                {
+                    await session.CloseAsync().ConfigureAwait(false);
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.LogToFile($"SESSION CREATION ERROR: Failed to create Session node for {sessionId}: {ex.Message}", "sync.log");
+                Logger.LogCrash($"CreateSessionNodeAsync failed for {sessionId}", ex);
+            }
+        }
+
+        /// <summary>
+        /// Marks a Session node as inactive when Revit closes, to help with cleanup.
+        /// </summary>
+        public async Task DeactivateSessionNodeAsync(string sessionId)
+        {
+            try
+            {
+                Logger.LogToFile($"SESSION DEACTIVATION: Marking session {sessionId} as inactive", "sync.log");
+                
+                const string query = @"
+                    MATCH (s:Session { id: $sessionId })
+                    SET s.status = 'inactive',
+                        s.lastUpdate = datetime($time)
+                    RETURN s.id AS sessionId";
+                
+                var session = _driver.AsyncSession();
+                try
+                {
+                    var result = await session.RunAsync(query, new { 
+                        sessionId = sessionId, 
+                        time = DateTime.UtcNow.ToString("o") 
+                    }).ConfigureAwait(false);
+                    
+                    Logger.LogToFile($"SESSION DEACTIVATION SUCCESS: Session {sessionId} marked as inactive", "sync.log");
+                }
+                finally
+                {
+                    await session.CloseAsync().ConfigureAwait(false);
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.LogToFile($"SESSION DEACTIVATION ERROR: Failed to deactivate session {sessionId}: {ex.Message}", "sync.log");
+                Logger.LogCrash($"DeactivateSessionNodeAsync failed for {sessionId}", ex);
             }
         }
 

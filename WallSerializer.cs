@@ -3,10 +3,10 @@ using System;
 using System.Collections.Generic;
 using System.Runtime.Versioning;
 
-using static SpaceTracker.ParameterUtils;
+using static NeoCollab.ParameterUtils;
 
 
-namespace SpaceTracker;
+namespace NeoCollab;
 
 [SupportedOSPlatform("windows")]
 public static class WallSerializer
@@ -29,6 +29,9 @@ public static class WallSerializer
         // Get Level information - critical for reconstruction
         Level level = wall.Document.GetElement(wall.LevelId) as Level;
         string baseLevelUid = level?.UniqueId ?? string.Empty;
+        
+        // Log coordinates being serialized for push operation  
+        Logger.LogToFile($"WALL SERIALIZE: Wall {wall.Id.Value} - Coordinates being pushed: Start({Math.Round(UnitConversion.ToMeters(s.X), 6):F3}, {Math.Round(UnitConversion.ToMeters(s.Y), 6):F3}, {Math.Round(UnitConversion.ToMeters(s.Z), 6):F3}) End({Math.Round(UnitConversion.ToMeters(e.X), 6):F3}, {Math.Round(UnitConversion.ToMeters(e.Y), 6):F3}, {Math.Round(UnitConversion.ToMeters(e.Z), 6):F3}) (meters)", "sync.log");
         
         var dict = new Dictionary<string, object>
         {

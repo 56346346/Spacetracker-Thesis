@@ -2,13 +2,13 @@ using System;
 using System.IO;
 using Serilog;
 
-namespace SpaceTracker
+namespace NeoCollab
 {
     internal static class Logger
     {
         private static readonly string _logDir = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-            "SpaceTracker",
+            "NeoCollab",
             "log"
         );
         private static readonly string _logPath =

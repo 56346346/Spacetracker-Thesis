@@ -4,7 +4,7 @@ using Autodesk.Revit.UI;
 using System;
 using System.Runtime.Versioning;
 
-namespace SpaceTracker
+namespace NeoCollab
 {
     [Transaction(TransactionMode.Manual)]
     [Regeneration(RegenerationOption.Manual)]
@@ -18,7 +18,7 @@ namespace SpaceTracker
             if (doc == null)
             {
                 Logger.LogToFile("PULL COMMAND FAILED: No active document found", "sync.log");
-                Autodesk.Revit.UI.TaskDialog.Show("SpaceTracker", "Kein aktives Dokument gefunden.");
+                Autodesk.Revit.UI.TaskDialog.Show("NeoCollab", "Kein aktives Dokument gefunden.");
                 return Result.Failed;
             }
 
@@ -27,8 +27,8 @@ namespace SpaceTracker
                 var sessionId = CommandManager.Instance.SessionId;
                 Logger.LogToFile($"PULL COMMAND STARTED: User initiated pull for document '{doc.Title}' with session {sessionId} at {startTime:yyyy-MM-dd HH:mm:ss.fff}", "sync.log");
                 
-                // Use the global GraphPullHandler instance from SpaceTrackerClass
-                var pullHandler = SpaceTrackerClass.GraphPullHandlerInstance;
+                // Use the global GraphPullHandler instance from NeoCollabClass
+                var pullHandler = NeoCollabClass.GraphPullHandlerInstance;
                 if (pullHandler == null)
                 {
                     Logger.LogToFile("PULL COMMAND FALLBACK: GraphPullHandler instance not available, using direct call", "sync.log");
@@ -44,7 +44,7 @@ namespace SpaceTracker
                 
                 var duration = DateTime.Now - startTime;
                 Logger.LogToFile($"PULL COMMAND COMPLETED: Pull request finished in {duration.TotalMilliseconds:F0}ms", "sync.log");
-                Autodesk.Revit.UI.TaskDialog.Show("SpaceTracker", "Pull-Request wurde gestartet. Überprüfen Sie die Logs für Details.");
+                Autodesk.Revit.UI.TaskDialog.Show("NeoCollab", "Pull-Request wurde gestartet. Überprüfen Sie die Logs für Details.");
                 return Result.Succeeded;
             }
             catch (Exception ex)
@@ -53,7 +53,7 @@ namespace SpaceTracker
                 Logger.LogToFile($"PULL COMMAND ERROR: Pull command failed after {duration.TotalMilliseconds:F0}ms - {ex.Message}", "sync.log");
                 Logger.LogCrash("GraphPullCommand failed", ex);
                 message = ex.Message;
-                Autodesk.Revit.UI.TaskDialog.Show("SpaceTracker Fehler", $"Pull-Command fehlgeschlagen: {ex.Message}");
+                Autodesk.Revit.UI.TaskDialog.Show("NeoCollab Fehler", $"Pull-Command fehlgeschlagen: {ex.Message}");
                 return Result.Failed;
             }
         }

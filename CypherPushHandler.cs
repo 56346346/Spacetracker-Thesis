@@ -6,7 +6,7 @@ using System.Linq;
 
 
 
-namespace SpaceTracker
+namespace NeoCollab
 {
     public class CypherPushHandler : IExternalEventHandler
     {
@@ -31,7 +31,7 @@ namespace SpaceTracker
                         _ = Task.Run(async () =>
                         {
                             Logger.LogToFile("SOLIBRI VALIDATION: Starting background validation", "solibri.log");
-                            await SpaceTrackerClass.SolibriLock.WaitAsync();
+                            await NeoCollabClass.SolibriLock.WaitAsync();
                             try
                             {
                                 // NOTE: SolibriRulesetValidator disabled - replaced by SolibriValidationService
@@ -49,7 +49,7 @@ namespace SpaceTracker
                             }
                             finally
                             {
-                                SpaceTrackerClass.SolibriLock.Release();
+                                NeoCollabClass.SolibriLock.Release();
                             }
                         });
                     }

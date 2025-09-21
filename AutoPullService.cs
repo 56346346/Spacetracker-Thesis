@@ -6,7 +6,7 @@ using System.Linq;
 using Neo4j.Driver;
 using Autodesk.Revit.UI;
 
-namespace SpaceTracker
+namespace NeoCollab
 {
     /// <summary>
     /// Event-based service that automatically triggers pull operations when ChangeLog entries 
@@ -26,7 +26,9 @@ namespace SpaceTracker
         private static UIApplication _uiApplication;
         
         // Delay before executing pull after detecting changes (allows batching)
-        private static readonly TimeSpan PullDelay = TimeSpan.FromSeconds(0.5);
+        // CRITICAL FIX: Increased from 0.5s to 1.5s to allow push transactions to complete before pull reads from Neo4j
+        // This prevents race condition where pull reads old data before push transaction commits
+        private static readonly TimeSpan PullDelay = TimeSpan.FromSeconds(1.5);
 
         public AutoPullService(Neo4jConnector neo4jConnector, GraphPuller graphPuller)
         {
@@ -98,9 +100,9 @@ namespace SpaceTracker
                 
                 // Debouncing: Don't execute pull if one was executed recently
                 var timeSinceLastPull = DateTime.UtcNow - _lastPullTime;
-                if (timeSinceLastPull < TimeSpan.FromSeconds(5))
+                if (timeSinceLastPull < TimeSpan.FromSeconds(1))
                 {
-                    Logger.LogToFile($"AUTO-PULL DEBOUNCED: Skipping pull, last pull was {timeSinceLastPull.TotalSeconds:F1} seconds ago (< 5s threshold)", "sync.log");
+                    Logger.LogToFile($"AUTO-PULL DEBOUNCED: Skipping pull, last pull was {timeSinceLastPull.TotalSeconds:F1} seconds ago (< 1s threshold)", "sync.log");
                     return;
                 }
                 
@@ -108,7 +110,7 @@ namespace SpaceTracker
                 Logger.LogToFile($"AUTO-PULL EXECUTE: Starting automatic pull for session {currentSessionId} at {_lastPullTime:HH:mm:ss.fff}", "sync.log");
 
                 // Use the GraphPullHandler ExternalEvent to ensure thread safety
-                var pullHandler = SpaceTrackerClass.GraphPullHandlerInstance;
+                var pullHandler = NeoCollabClass.GraphPullHandlerInstance;
                 if (pullHandler != null)
                 {
                     // Get current active document from UIApplication
@@ -160,7 +162,7 @@ namespace SpaceTracker
                 }
                 else
                 {
-                    Logger.LogToFile("AUTO-PULL ERROR: GraphPullHandler instance not available from SpaceTrackerClass", "sync.log");
+                    Logger.LogToFile("AUTO-PULL ERROR: GraphPullHandler instance not available from NeoCollabClass", "sync.log");
                 }
                 
                 Logger.LogToFile($"AUTO-PULL EXECUTE END: Finished automatic pull request for session {currentSessionId}", "sync.log");

@@ -10,10 +10,10 @@ using System.IO.Compression;
 using System.Xml.Linq;
 using System.IO;                     // für Path
 using Autodesk.Revit.DB.Architecture;// für Room
-using SpaceTracker;
+using NeoCollab;
 using System.Threading;
 
-namespace SpaceTracker
+namespace NeoCollab
 {
     public class DatabaseUpdateHandler : IExternalEventHandler
     {
@@ -52,9 +52,51 @@ namespace SpaceTracker
                 if (_pushEvent != null && !_pushEvent.IsPending)
                 {
                     _pushEvent.Raise();
+                    Logger.LogToFile("DATABASE UPDATE: Push event raised after UpdateGraph", "sync.log");
+                    
+                    // SOLIBRI FIX: Trigger Solibri validation after Neo4j push completes
+                    // This ensures Solibri is always up-to-date and not one iteration behind
+                    Task.Run(async () =>
+                    {
+                        try
+                        {
+                            // Small delay to ensure Neo4j push completes
+                            await Task.Delay(500);
+                            
+                            Logger.LogToFile("DATABASE UPDATE SOLIBRI: Triggering validation after UpdateGraph", "solibri.log");
+                            
+                            var solibriService = new SolibriValidationService();
+                            var allChangedIds = processedChanges
+                                .SelectMany(c => c.AddedElements.Select(e => e.Id.Value)
+                                    .Concat(c.ModifiedElements.Select(e => e.Id.Value)))
+                                .Distinct()
+                                .ToList();
+                            
+                            var allDeletedIds = processedChanges
+                                .SelectMany(c => c.DeletedElementIds.Select(id => id.Value))
+                                .Distinct()
+                                .ToList();
+                            
+                            Logger.LogToFile($"DATABASE UPDATE SOLIBRI: Validating {allChangedIds.Count} changed and {allDeletedIds.Count} deleted elements", "solibri.log");
+                            
+                            if (allChangedIds.Count > 0 || allDeletedIds.Count > 0)
+                            {
+                                var changedElementIds = allChangedIds.Select(id => new ElementId(id)).ToList();
+                                var deletedElementIds = allDeletedIds.Select(id => new ElementId(id)).ToList();
+                                
+                                await solibriService.ValidateChangeLogElementsAsync(app.ActiveUIDocument.Document, changedElementIds, deletedElementIds, new List<string>());
+                                Logger.LogToFile("DATABASE UPDATE SOLIBRI: Validation completed successfully", "solibri.log");
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            Logger.LogToFile($"DATABASE UPDATE SOLIBRI: Validation failed: {ex.Message}", "solibri.log");
+                        }
+                    });
                 }
                 else
                 {
+                    Logger.LogToFile("DATABASE UPDATE: Push event is pending or null, skipping immediate push", "sync.log");
                 }
 
             }
@@ -120,6 +162,7 @@ namespace SpaceTracker
                       
                       // All Solibri functionality has been moved to SolibriValidationService
                       // This ensures better timing and integration with the ChangeLog system
+                      await Task.Delay(1); // Minimal delay to make async proper
                   }
                   catch (Exception ex)
                   {
@@ -201,7 +244,7 @@ MERGE (e)-[:HAS_ISSUE]->(i)";
 
 
         // Name des ExternalEvents.
-        public string GetName() => "SpaceTracker Real-Time Sync";
+        public string GetName() => "NeoCollab Real-Time Sync";
 
         // Reicht eine Änderung zur späteren Verarbeitung ein und startet das Event.
         public void EnqueueChange(ChangeData data)

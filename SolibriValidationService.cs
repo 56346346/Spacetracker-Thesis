@@ -14,7 +14,7 @@ using System.Threading;
 using System.Net;
 using System.Text.Json;
 
-namespace SpaceTracker
+namespace NeoCollab
 {
     /// <summary>
     /// Complete Solibri integration service handling validation and REST API communication
@@ -44,7 +44,7 @@ namespace SpaceTracker
             {
                 Http.BaseAddress = new Uri(_baseUrl);
             }
-            _tempDirectory = Path.Combine(Path.GetTempPath(), "SpaceTracker", "Solibri");
+            _tempDirectory = Path.Combine(Path.GetTempPath(), "NeoCollab", "Solibri");
             Directory.CreateDirectory(_tempDirectory);
         }
 
@@ -55,12 +55,10 @@ namespace SpaceTracker
         {
             try
             {
-                Logger.LogToFile($"SOLIBRI VALIDATION: Starting validation for {changedElementIds.Count} changed + {deletedElementIds.Count} deleted elements", "solibri.log");
-                Logger.LogToFile($"SOLIBRI VALIDATION: Changed elements: [{string.Join(", ", changedElementIds)}]", "solibri.log");
-                Logger.LogToFile($"SOLIBRI VALIDATION: Deleted elements: [{string.Join(", ", deletedElementIds)}]", "solibri.log");
+                Logger.LogToFile($"SOLIBRI VALIDATION: Starting - {changedElementIds.Count} changed, {deletedElementIds.Count} deleted", "solibri.log");
                 if (deletedIfcGuids != null && deletedIfcGuids.Count > 0)
                 {
-                    Logger.LogToFile($"SOLIBRI VALIDATION: Deleted IFC-GUIDs: [{string.Join(", ", deletedIfcGuids)}]", "solibri.log");
+                    Logger.LogToFile($"SOLIBRI DELETE: {deletedIfcGuids.Count} IFC-GUIDs found", "solibri.log");
                 }
 
                 // Check if Solibri is running
@@ -70,6 +68,10 @@ namespace SpaceTracker
                     Autodesk.Revit.UI.TaskDialog.Show("Solibri Validation", "Solibri REST API ist nicht erreichbar. Bitte starten Sie Solibri mit --rest-api-server-port=10876 --rest-api-server-http");
                     return false;
                 }
+
+                // CRITICAL FIX: Get current model ID from Solibri before operations
+                await RetrieveCurrentModelIdAsync();
+                Logger.LogToFile($"SOLIBRI MODEL ID: Retrieved current model ID: '{_currentModelId}'", "solibri.log");
 
                 // Export changed elements to IFC (only if there are changed elements)
                 string ifcPath = null;
@@ -100,13 +102,13 @@ namespace SpaceTracker
                     {
                         // Use provided IFC-GUIDs
                         guidsToDelete = deletedIfcGuids;
-                        Logger.LogToFile($"SOLIBRI DELETE: Using provided IFC-GUIDs: [{string.Join(", ", guidsToDelete)}]", "solibri.log");
+                        Logger.LogToFile($"SOLIBRI DELETE: Using {guidsToDelete.Count} provided IFC-GUIDs", "solibri.log");
                     }
                     else
                     {
                         // Fallback: try to extract from elements (likely to fail for deleted elements)
                         guidsToDelete = GetIfcGuidsForElements(doc, deletedElementIds);
-                        Logger.LogToFile($"SOLIBRI DELETE: Extracted IFC-GUIDs from elements: [{string.Join(", ", guidsToDelete)}]", "solibri.log");
+                        Logger.LogToFile($"SOLIBRI DELETE: Extracted {guidsToDelete.Count} IFC-GUIDs from elements", "solibri.log");
                     }
                     
                     if (guidsToDelete.Any())
@@ -116,15 +118,17 @@ namespace SpaceTracker
                         {
                             Logger.LogToFile("SOLIBRI DELETE: No current model ID for deletion operation", "solibri.log");
                             Logger.LogToFile("SOLIBRI DELETE: Cannot delete components without model ID", "solibri.log");
-                            return false;
                         }
-                        
-                        Logger.LogToFile($"SOLIBRI DELETE: Deleting {guidsToDelete.Count} components from Solibri", "solibri.log");
-                        await DeleteComponentsAsync(guidsToDelete);
+                        else
+                        {
+                            Logger.LogToFile($"SOLIBRI DELETE: Deleting {guidsToDelete.Count} components from Solibri", "solibri.log");
+                            await DeleteComponentsAsync(guidsToDelete);
+                        }
                     }
                     else
                     {
-                        Logger.LogToFile("SOLIBRI DELETE: No IFC GUIDs found for deleted elements", "solibri.log");
+                        Logger.LogToFile("SOLIBRI DELETE: No IFC GUIDs found for deleted elements - cannot delete from Solibri", "solibri.log");
+                        Logger.LogToFile("SOLIBRI DELETE: This is expected for elements deleted in the same session they were created", "solibri.log");
                     }
                 }
 
@@ -136,6 +140,34 @@ namespace SpaceTracker
                 {
                     Logger.LogToFile("SOLIBRI VALIDATION: No changes to validate", "solibri.log");
                     return true;
+                }
+
+                // CRITICAL FIX: Handle Insert/Modify with Partial Update + Selection Basket
+                if (hasChangedElements)
+                {
+                    Logger.LogToFile($"SOLIBRI PARTIAL UPDATE: Processing {changedElementIds.Count} Insert/Modify elements", "solibri.log");
+                    
+                    // Export partial IFC for changed elements only
+                    string partialIfcPath = await ExportPartialIfcAsync(doc, changedElementIds);
+                    if (!string.IsNullOrEmpty(partialIfcPath) && File.Exists(partialIfcPath))
+                    {
+                        Logger.LogToFile($"SOLIBRI PARTIAL UPDATE: Partial IFC exported to {partialIfcPath}", "solibri.log");
+                        
+                        // Upload partial update to Solibri
+                        string partialModelId = await UploadPartialUpdateAsync(partialIfcPath);
+                        if (!string.IsNullOrEmpty(partialModelId))
+                        {
+                            Logger.LogToFile($"SOLIBRI PARTIAL UPDATE: Partial update successful, model ID: {partialModelId}", "solibri.log");
+                            
+                            // Add changed elements to Selection Basket
+                            var changedGuids = ExtractIfcGuidsFromElements(doc, changedElementIds);
+                            if (changedGuids.Any())
+                            {
+                                await SetSelectionBasketAsync(changedGuids);
+                                Logger.LogToFile($"SOLIBRI SELECTION BASKET: Added {changedGuids.Count} elements to selection basket", "solibri.log");
+                            }
+                        }
+                    }
                 }
 
                 // Start validation only if we have a model to validate
@@ -201,12 +233,12 @@ namespace SpaceTracker
                 var ifcPath = Path.Combine(_tempDirectory, $"validation_{timestamp}.ifc");
 
                 // Use existing IFC export functionality
-                SpaceTrackerClass.RequestIfcExport(doc, elementIds);
+                NeoCollabClass.RequestIfcExport(doc, elementIds);
                 
                 // Wait a moment for export to complete
                 await Task.Delay(1000);
                 
-                var exportedPath = SpaceTrackerClass.ExportHandler?.ExportedPath;
+                var exportedPath = NeoCollabClass.ExportHandler?.ExportedPath;
                 if (!string.IsNullOrEmpty(exportedPath) && File.Exists(exportedPath))
                 {
                     // Copy to our temp directory
@@ -653,6 +685,148 @@ namespace SpaceTracker
             }
 
             throw new Exception("Could not extract model ID from response");
+        }
+
+        private Task<string> ExportPartialIfcAsync(Document doc, List<ElementId> elementIds)
+        {
+            try
+            {
+                Logger.LogToFile($"SOLIBRI PARTIAL IFC: Exporting {elementIds.Count} elements for partial update", "solibri.log");
+                
+                // Use SpaceExtractor to export IFC subset
+                var extractor = new SpaceExtractor(CommandManager.Instance);
+                string ifcPath = extractor.ExportIfcSubset(doc, elementIds);
+                
+                if (!string.IsNullOrEmpty(ifcPath) && File.Exists(ifcPath))
+                {
+                    Logger.LogToFile($"SOLIBRI PARTIAL IFC: Successfully exported to {ifcPath}", "solibri.log");
+                    return Task.FromResult(ifcPath);
+                }
+                else
+                {
+                    Logger.LogToFile("SOLIBRI PARTIAL IFC: Export failed - no file created", "solibri.log");
+                    return Task.FromResult<string>(null);
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.LogToFile($"SOLIBRI PARTIAL IFC: Export failed: {ex.Message}", "solibri.log");
+                return Task.FromResult<string>(null);
+            }
+        }
+
+        private async Task<string> UploadPartialUpdateAsync(string ifcPath)
+        {
+            try
+            {
+                Logger.LogToFile($"SOLIBRI PARTIAL UPLOAD: Uploading partial update from {ifcPath}", "solibri.log");
+                
+                // Use existing upload but as partial update if model already exists
+                if (!string.IsNullOrEmpty(_currentModelId))
+                {
+                    return await UploadIfcAsync(ifcPath, true); // true = partial update
+                }
+                else
+                {
+                    return await UploadIfcAsync(ifcPath, false); // false = new model
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.LogToFile($"SOLIBRI PARTIAL UPLOAD: Upload failed: {ex.Message}", "solibri.log");
+                return null;
+            }
+        }
+
+        private List<string> ExtractIfcGuidsFromElements(Document doc, List<ElementId> elementIds)
+        {
+            var guids = new List<string>();
+            try
+            {
+                foreach (var elementId in elementIds)
+                {
+                    var element = doc.GetElement(elementId);
+                    if (element != null)
+                    {
+                        // Get IFC GUID from element
+                        var ifcGuidParam = element.get_Parameter(BuiltInParameter.IFC_GUID);
+                        if (ifcGuidParam != null && !string.IsNullOrEmpty(ifcGuidParam.AsString()))
+                        {
+                            guids.Add(ifcGuidParam.AsString());
+                        }
+                    }
+                }
+                Logger.LogToFile($"SOLIBRI GUID EXTRACTION: Extracted {guids.Count} IFC GUIDs from {elementIds.Count} elements", "solibri.log");
+            }
+            catch (Exception ex)
+            {
+                Logger.LogToFile($"SOLIBRI GUID EXTRACTION: Failed: {ex.Message}", "solibri.log");
+            }
+            return guids;
+        }
+
+        private async Task SetSelectionBasketAsync(List<string> ifcGuids)
+        {
+            try
+            {
+                Logger.LogToFile($"SOLIBRI SELECTION BASKET: Setting selection basket with {ifcGuids.Count} GUIDs", "solibri.log");
+                
+                var json = JsonSerializer.Serialize(ifcGuids);
+                var content = new StringContent(json, Encoding.UTF8, "application/json");
+                
+                var response = await Http.PostAsync("selectionBasket", content);
+                
+                if (response.IsSuccessStatusCode)
+                {
+                    Logger.LogToFile($"SOLIBRI SELECTION BASKET: Successfully set selection basket", "solibri.log");
+                }
+                else
+                {
+                    var error = await response.Content.ReadAsStringAsync();
+                    Logger.LogToFile($"SOLIBRI SELECTION BASKET: Failed to set selection basket: {response.StatusCode} - {error}", "solibri.log");
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.LogToFile($"SOLIBRI SELECTION BASKET: Exception: {ex.Message}", "solibri.log");
+            }
+        }
+
+        private async Task RetrieveCurrentModelIdAsync()
+        {
+            try
+            {
+                Logger.LogToFile("SOLIBRI MODEL ID: Retrieving current model ID from Solibri", "solibri.log");
+                
+                var response = await Http.GetAsync("models");
+                
+                if (response.IsSuccessStatusCode)
+                {
+                    var jsonContent = await response.Content.ReadAsStringAsync();
+                    var models = JsonSerializer.Deserialize<ModelInfo[]>(jsonContent);
+                    
+                    if (models != null && models.Length > 0)
+                    {
+                        _currentModelId = models[0].Uuid;
+                        Logger.LogToFile($"SOLIBRI MODEL ID: Found model ID: {_currentModelId}", "solibri.log");
+                    }
+                    else
+                    {
+                        _currentModelId = string.Empty;
+                        Logger.LogToFile("SOLIBRI MODEL ID: No models found in Solibri", "solibri.log");
+                    }
+                }
+                else
+                {
+                    _currentModelId = string.Empty;
+                    Logger.LogToFile($"SOLIBRI MODEL ID: Failed to retrieve models: {response.StatusCode}", "solibri.log");
+                }
+            }
+            catch (Exception ex)
+            {
+                _currentModelId = string.Empty;
+                Logger.LogToFile($"SOLIBRI MODEL ID: Exception retrieving model ID: {ex.Message}", "solibri.log");
+            }
         }
 
         public class ModelInfo

@@ -4,7 +4,7 @@ using Autodesk.Revit.DB;
 using System.Collections.Concurrent;
 
 
-namespace SpaceTracker
+namespace NeoCollab
 {
     public class GraphPullHandler : IExternalEventHandler
     {
@@ -79,7 +79,7 @@ namespace SpaceTracker
 
                 Logger.LogToFile($"PULL HANDLER STARTED: Session {sessionId} on document '{doc.Title}' at {startTime:yyyy-MM-dd HH:mm:ss.fff}", "sync.log");
 
-                using (var tx = new Transaction(doc, "SpaceTracker Pull"))
+                using (var tx = new Transaction(doc, "NeoCollab Pull"))
                 {
                     Logger.LogToFile("PULL TRANSACTION STARTED: Beginning Revit transaction", "sync.log");
                     tx.Start();
@@ -100,7 +100,7 @@ namespace SpaceTracker
                         Logger.LogCrash($"PULL TRANSACTION FAILED: Rolled back after {duration.TotalMilliseconds:F0}ms", ex);
                         
                         // Show user-friendly error message
-                        Autodesk.Revit.UI.TaskDialog.Show("SpaceTracker Pull", 
+                        Autodesk.Revit.UI.TaskDialog.Show("NeoCollab Pull", 
                             $"Pull failed: {ex.Message}\n\nCheck log files for details. Try using 'Acknowledge All' to reset the sync state.");
                         
                         // Don't re-throw to prevent Revit from hanging
@@ -113,7 +113,7 @@ namespace SpaceTracker
                 Logger.LogCrash($"PULL HANDLER CRITICAL ERROR: Failed after {duration.TotalMilliseconds:F0}ms", ex);
                 
                 // Show critical error dialog but don't crash Revit
-                Autodesk.Revit.UI.TaskDialog.Show("SpaceTracker Critical Error", 
+                Autodesk.Revit.UI.TaskDialog.Show("NeoCollab Critical Error", 
                     $"Critical error in pull handler: {ex.Message}\n\nRevit should remain stable. Check logs for details.");
             }
             finally

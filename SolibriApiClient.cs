@@ -7,12 +7,12 @@ using System.Threading.Tasks;
 using System.Collections.Generic;
 using System.Threading;
 using System.Net;
-using SpaceTracker;
+using NeoCollab;
 using System.Text.Json;
 using Autodesk.Revit.UI;
 using System.Linq;
 
-namespace SpaceTracker
+namespace NeoCollab
 {
     /// <summary>
     /// Simplified Solibri REST API client for ChangeLog-based validation
@@ -99,6 +99,7 @@ namespace SpaceTracker
         /// <summary>
         /// Starts validation/checking for the current model
         /// </summary>
+        /// funktioniert nicht
         public async Task StartCheckingAsync()
         {
             Logger.LogToFile("SOLIBRI CHECKING: Starting validation", "solibri.log");
@@ -112,6 +113,8 @@ namespace SpaceTracker
         /// <summary>
         /// Waits for checking to complete by polling status
         /// </summary>
+        ///         /// funktioniert nicht
+
         public async Task<bool> WaitForCheckingCompleteAsync(TimeSpan timeout)
         {
             Logger.LogToFile("SOLIBRI CHECKING: Waiting for completion", "solibri.log");
@@ -141,6 +144,8 @@ namespace SpaceTracker
         /// <summary>
         /// Exports BCF-XML with validation results
         /// </summary>
+                /// funktioniert nicht
+
         public async Task<string> ExportBcfXmlAsync(string outputDirectory)
         {
             if (string.IsNullOrWhiteSpace(outputDirectory))

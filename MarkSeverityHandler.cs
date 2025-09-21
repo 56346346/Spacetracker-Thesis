@@ -2,7 +2,7 @@ using Autodesk.Revit.DB;
 using Autodesk.Revit.UI;
 using System.Collections.Generic;
 
-namespace SpaceTracker
+namespace NeoCollab
 {
     public class MarkSeverityHandler : IExternalEventHandler
     {
@@ -11,7 +11,7 @@ namespace SpaceTracker
         public void Execute(UIApplication app)
         {
             if (SeverityMap != null && SeverityMap.Count > 0)
-                SpaceTrackerClass.MarkElementsBySeverity(SeverityMap);
+                NeoCollabClass.MarkElementsBySeverity(SeverityMap);
             SeverityMap = new();
         }
 

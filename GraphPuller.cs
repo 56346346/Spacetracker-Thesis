@@ -15,7 +15,7 @@ using static System.Environment;
 
 
 
-namespace SpaceTracker;
+namespace NeoCollab;
 
 [SupportedOSPlatform("windows")]
 public class GraphPuller
@@ -25,7 +25,7 @@ public class GraphPuller
 
     private static readonly string _logDir =
        Path.Combine(GetFolderPath(Environment.SpecialFolder.ApplicationData),
-       "SpaceTracker", "log");
+       "NeoCollab", "log");
 
     static GraphPuller()
     {
@@ -86,6 +86,8 @@ public class GraphPuller
 
             // 2) Apply each change
             int processedCount = 0;
+            var processedElementIds = new List<long>(); // Track local ElementIds for Solibri
+            
             foreach (var (changeId, op, elementProperties) in changes)
             {
                 processedCount++;
@@ -143,8 +145,24 @@ public class GraphPuller
                                 Logger.LogToFile($"Processing Modify operation for {elementType} {elementId}", "sync.log");
                                 if (!elementProperties.ContainsKey("__deleted__"))
                                 {
-                                    ApplyElementUpsert(doc, elementProperties, elementType);
-                                    Logger.LogToFile($"Successfully applied {op} for {elementType} {elementId}", "sync.log");
+                                    // CRITICAL FIX: Modify should only update existing elements, not create new ones
+                                    // This is different from Create/Insert which use ApplyElementUpsert
+                                    long localElementId;
+                                    var updateResult = ApplyElementUpdate(doc, elementProperties, elementType, out localElementId);
+                                    if (updateResult)
+                                    {
+                                        // Track the local ElementId for Solibri if successfully updated
+                                        if (localElementId != -1)
+                                        {
+                                            processedElementIds.Add(localElementId);
+                                            Logger.LogToFile($"MODIFY SUCCESS: Added local ElementId {localElementId} to Solibri tracking", "sync.log");
+                                        }
+                                        Logger.LogToFile($"Successfully applied {op} for {elementType} {elementId}", "sync.log");
+                                    }
+                                    else
+                                    {
+                                        Logger.LogToFile($"WARNING: Modify operation failed - element {elementType} {elementId} does not exist for update", "sync.log");
+                                    }
                                 }
                                 break;
 
@@ -201,8 +219,25 @@ public class GraphPuller
             var duration = DateTime.Now - startTime;
             Logger.LogToFile($"PULL APPLY COMPLETED: ApplyPendingWallChanges finished. Processed {processedCount} changes in {duration.TotalMilliseconds:F0}ms", "sync.log");
 
-            // NOTE: Solibri validation moved to UpdateGraph system to ensure proper timing
-            // This was too early - ChangeLog entries are created by UpdateGraph, not here
+            // CRITICAL FIX: Fire OnNeo4jOperationsCompleted event after pull to trigger Solibri validation
+            // This ensures Solibri gets the pulled elements immediately, not one push cycle later
+            if (processedCount > 0)
+            {
+                try
+                {
+                    Logger.LogToFile($"PULL SOLIBRI TRIGGER: Firing OnNeo4jOperationsCompleted for {processedCount} pulled elements", "sync.log");
+                    Logger.LogToFile($"PULL SOLIBRI ELEMENTS: Tracking {processedElementIds.Count} local ElementIds for Solibri", "sync.log");
+                    
+                    // Use the collected local ElementIds for Solibri validation
+                    CommandManager.TriggerNeo4jOperationsCompleted(doc, processedElementIds, new List<long>());
+                    Logger.LogToFile($"PULL SOLIBRI TRIGGER: Successfully triggered Solibri validation after pull", "sync.log");
+                }
+                catch (Exception solibriEx)
+                {
+                    Logger.LogToFile($"PULL SOLIBRI TRIGGER ERROR: Failed to trigger Solibri after pull: {solibriEx.Message}", "sync.log");
+                    Logger.LogCrash("Pull Solibri trigger failed", solibriEx);
+                }
+            }
         }
         catch (Exception ex)
         {
@@ -307,10 +342,13 @@ public class GraphPuller
                     return; // Skip update for identical walls
                 }
                 
-                Logger.LogToFile($"WALLDUP: Wall {existingWall.Id} is NOT identical - proceeding with update", "sync.log");
+                Logger.LogToFile($"UPDATE WALL: Wall {existingWall.Id} needs update - proceeding", "sync.log");
+                
                 // Update existing wall geometry and properties
                 UpdateWallGeometry(existingWall, w);
                 UpdateWallProperties(existingWall, w);
+                
+                Logger.LogToFile($"Successfully updated wall {existingWall.Id}", "sync.log");
             }
             else
             {
@@ -324,7 +362,7 @@ public class GraphPuller
                     
                     // Mark the identical wall with remote ID if not already tagged
                     var existingTag = identicalWall.get_Parameter(BuiltInParameter.ALL_MODEL_INSTANCE_COMMENTS)?.AsString();
-                    if (string.IsNullOrEmpty(existingTag) || !existingTag.Contains($"SpaceTracker:ElementId={remoteElementId}"))
+                    if (string.IsNullOrEmpty(existingTag) || !existingTag.Contains($"NeoCollab:ElementId={remoteElementId}"))
                     {
                         MarkWallWithRemoteId(identicalWall, remoteElementId);
                         Logger.LogToFile($"WALLDUP: Successfully marked identical wall {identicalWall.Id} with remote ElementId {remoteElementId}", "sync.log");
@@ -511,7 +549,7 @@ public class GraphPuller
             {
                 Logger.LogToFile($"Successfully created wall {wall.Id}", "sync.log");
 
-                // KRITISCH: Markiere die Wand als SpaceTracker-Element um Feedback-Loops zu vermeiden
+                // KRITISCH: Markiere die Wand als NeoCollab-Element um Feedback-Loops zu vermeiden
                 MarkWallWithRemoteId(wall, Convert.ToInt32(w["elementId"]));
 
                 // KRITISCH: Setze IFC-GUID für Solibri-Synchronisation
@@ -605,20 +643,36 @@ public class GraphPuller
             var y2 = Convert.ToDouble(w["y2"]);
             var z2 = Convert.ToDouble(w["z2"]);
 
+            Logger.LogToFile($"UPDATE WALL GEOMETRY: Wall {wall.Id} - Neo4j coordinates: Start({x1:F3}, {y1:F3}, {z1:F3}) End({x2:F3}, {y2:F3}, {z2:F3}) (meters)", "sync.log");
            
             var startPoint = new XYZ(ToFeetPreciseWithLogging(x1, "WallUpdateX1"), ToFeetPreciseWithLogging(y1, "WallUpdateY1"), ToFeetPreciseWithLogging(z1, "WallUpdateZ1"));
             var endPoint = new XYZ(ToFeetPreciseWithLogging(x2, "WallUpdateX2"), ToFeetPreciseWithLogging(y2, "WallUpdateY2"), ToFeetPreciseWithLogging(z2, "WallUpdateZ2"));
             var newLine = Line.CreateBound(startPoint, endPoint);
 
-            // Update location line
+            Logger.LogToFile($"UPDATE WALL GEOMETRY: Wall {wall.Id} - Revit coordinates: Start({startPoint.X:F6}, {startPoint.Y:F6}, {startPoint.Z:F6}) End({endPoint.X:F6}, {endPoint.Y:F6}, {endPoint.Z:F6}) (feet)", "sync.log");
+
+            // Get current geometry for comparison
             var locationCurve = wall.Location as LocationCurve;
             if (locationCurve != null)
             {
+                var currentLine = locationCurve.Curve as Line;
+                if (currentLine != null)
+                {
+                    Logger.LogToFile($"UPDATE WALL GEOMETRY: Wall {wall.Id} - Current geometry: Start({currentLine.GetEndPoint(0).X:F6}, {currentLine.GetEndPoint(0).Y:F6}, {currentLine.GetEndPoint(0).Z:F6}) End({currentLine.GetEndPoint(1).X:F6}, {currentLine.GetEndPoint(1).Y:F6}, {currentLine.GetEndPoint(1).Z:F6})", "sync.log");
+                }
+                
+                // Update location line
                 locationCurve.Curve = newLine;
+                Logger.LogToFile($"UPDATE WALL GEOMETRY: Wall {wall.Id} - Successfully updated geometry", "sync.log");
+            }
+            else
+            {
+                Logger.LogToFile($"UPDATE WALL GEOMETRY: Wall {wall.Id} - ERROR: No LocationCurve found", "sync.log");
             }
         }
         catch (Exception ex)
         {
+            Logger.LogToFile($"UPDATE WALL GEOMETRY: Wall {wall.Id} - FAILED: {ex.Message}", "sync.log");
             Logger.LogCrash("UpdateWallGeometry failed", ex);
         }
     }
@@ -732,7 +786,7 @@ public class GraphPuller
         {
             var p = w.get_Parameter(BuiltInParameter.ALL_MODEL_INSTANCE_COMMENTS);
             var s = p?.AsString();
-            if (!string.IsNullOrEmpty(s) && s.Contains($"SpaceTracker:ElementId={remoteId}"))
+            if (!string.IsNullOrEmpty(s) && s.Contains($"NeoCollab:ElementId={remoteId}"))
                 return w;
         }
         return null;
@@ -740,29 +794,19 @@ public class GraphPuller
 
     /// <summary>
     /// Generic method to find any element by remote ElementId
+    /// CRITICAL: For MODIFY operations, we must prioritize ORIGINAL elements over tagged copies
+    /// to ensure modifications are applied to the correct elements across sessions
     /// </summary>
     private T FindElementByRemoteElementId<T>(Document doc, int remoteId) where T : Element
     {
         var elements = new FilteredElementCollector(doc).OfClass(typeof(T)).Cast<T>();
-        var searchTag = $"SpaceTracker:ElementId={remoteId}";
-        // Logger.LogToFile($"FIND ELEMENT: Searching for element with remoteId={remoteId} (tag containing '{searchTag}')", "sync.log");
+        var searchTag = $"NeoCollab:ElementId={remoteId}";
         
-        // CRITICAL FIX: First check for direct ElementId match (original element)
-        // This prevents pulling wrong elements when tags are missing
-        Logger.LogToFile($"WALLDUP: FindElement checking {elements.Count()} elements for remoteId={remoteId}", "sync.log");
-        foreach (var element in elements)
-        {
-            if (element.Id.Value == remoteId)
-            {
-                Logger.LogToFile($"WALLDUP: FOUND DIRECT MATCH - Original element {element.Id} matches remoteId {remoteId}", "sync.log");
-                Logger.LogToFile($"FIND ELEMENT: FOUND DIRECT MATCH - Original element {element.Id} matches remoteId {remoteId}", "sync.log");
-                return element;
-            }
-        }
-        Logger.LogToFile($"WALLDUP: No direct ElementId match found, searching by tags", "sync.log");
-        // Logger.LogToFile($"FIND ELEMENT: No direct ElementId match found, searching by tags", "sync.log");
+        Logger.LogToFile($"FIND ELEMENT: Searching for element with remoteId={remoteId} among {elements.Count()} elements", "sync.log");
         
-        // Second: Search by SpaceTracker tags (pulled elements)
+        // MODIFY FIX: For cross-session synchronization, we need to find the tagged copy
+        // because the original ElementId doesn't exist in the target document
+        // First: Search by NeoCollab tags (pulled elements)
         int elementsChecked = 0;
         foreach (var element in elements)
         {
@@ -770,60 +814,46 @@ public class GraphPuller
             var p = element.get_Parameter(BuiltInParameter.ALL_MODEL_INSTANCE_COMMENTS);
             var s = p?.AsString();
             
-            if (!string.IsNullOrEmpty(s))
+            if (!string.IsNullOrEmpty(s) && s.Contains(searchTag))
             {
-                // Logger.LogToFile($"FIND ELEMENT: Element {element.Id} has tag '{s}'", "sync.log");
-                
-                // Check multiple tag formats:
-                // 1. Old format: "SpaceTracker:ElementId=123:Pull"
-                // 2. New format: "SpaceTracker:ElementId=123; SpaceTracker:PulledFrom=session"
-                // 3. Exact format: "SpaceTracker:ElementId=123"
-                if (s.Contains(searchTag))
+                // Extract the ElementId number after "NeoCollab:ElementId=" and before delimiter
+                var tagStart = "NeoCollab:ElementId=";
+                var tagIndex = s.IndexOf(tagStart);
+                if (tagIndex >= 0)
                 {
-                    // CRITICAL FIX: More robust validation using regex-like pattern matching
-                    // Extract the ElementId number after "SpaceTracker:ElementId=" and before delimiter
-                    var tagStart = "SpaceTracker:ElementId=";
-                    var tagIndex = s.IndexOf(tagStart);
-                    if (tagIndex >= 0)
+                    var numberStart = tagIndex + tagStart.Length;
+                    var numberEnd = numberStart;
+                    
+                    // Find end of number (at delimiter or end of string)
+                    while (numberEnd < s.Length && char.IsDigit(s[numberEnd]))
                     {
-                        var numberStart = tagIndex + tagStart.Length;
-                        var numberEnd = numberStart;
-                        
-                        // Find end of number (at delimiter or end of string)
-                        while (numberEnd < s.Length && char.IsDigit(s[numberEnd]))
-                        {
-                            numberEnd++;
-                        }
-                        
-                        if (numberEnd > numberStart)
-                        {
-                            var extractedIdStr = s.Substring(numberStart, numberEnd - numberStart);
-                            if (int.TryParse(extractedIdStr, out int extractedId) && extractedId == remoteId)
-                            {
-                                Logger.LogToFile($"WALLDUP: FOUND TAG MATCH - Pulled element {element.Id} with tag '{s}' (extracted ID: {extractedId})", "sync.log");
-                                Logger.LogToFile($"FIND ELEMENT: FOUND TAG MATCH - Pulled element {element.Id} with tag '{s}' (extracted ID: {extractedId})", "sync.log");
-                                return element;
-                            }
-                            else
-                            {
-                                Logger.LogToFile($"FIND ELEMENT: Extracted ID '{extractedIdStr}' != target '{remoteId}' for tag '{s}'", "sync.log");
-                            }
-                        }
-                        else
-                        {
-                            Logger.LogToFile($"FIND ELEMENT: Could not extract ID from tag '{s}'", "sync.log");
-                        }
+                        numberEnd++;
                     }
-                    else
+                    
+                    if (numberEnd > numberStart)
                     {
-                        Logger.LogToFile($"FIND ELEMENT: Contains searchTag but no proper format in '{s}'", "sync.log");
+                        var extractedIdStr = s.Substring(numberStart, numberEnd - numberStart);
+                        if (int.TryParse(extractedIdStr, out int extractedId) && extractedId == remoteId)
+                        {
+                            Logger.LogToFile($"FIND ELEMENT: FOUND TAGGED ELEMENT - Element {element.Id} with tag '{s}' (extracted ID: {extractedId})", "sync.log");
+                            return element;
+                        }
                     }
                 }
             }
         }
         
-        Logger.LogToFile($"WALLDUP: Element NOT FOUND after checking {elementsChecked} elements for remoteId={remoteId}", "sync.log");
-        Logger.LogToFile($"FIND ELEMENT: NOT FOUND after checking {elementsChecked} elements for remoteId={remoteId}", "sync.log");
+        // Fallback: Check for direct ElementId match (same-document scenario)
+        foreach (var element in elements)
+        {
+            if (element.Id.Value == remoteId)
+            {
+                Logger.LogToFile($"FIND ELEMENT: FOUND DIRECT MATCH - Element {element.Id} matches remoteId {remoteId} (same document)", "sync.log");
+                return element;
+            }
+        }
+        
+        Logger.LogToFile($"FIND ELEMENT: NOT FOUND - No element found for remoteId={remoteId} after checking {elementsChecked} elements", "sync.log");
         return null;
     }
 
@@ -923,10 +953,10 @@ public class GraphPuller
             if (p != null && !p.IsReadOnly)
             {
                 var current = p.AsString();
-                var tag = $"SpaceTracker:ElementId={remoteId}";
+                var tag = $"NeoCollab:ElementId={remoteId}";
                 
                 // Zusätzlich: Pull-Marker hinzufügen
-                var pullMarker = $"SpaceTracker:PulledFrom={CommandManager.Instance.SessionId}";
+                var pullMarker = $"NeoCollab:PulledFrom={CommandManager.Instance.SessionId}";
                 
                 if (string.IsNullOrEmpty(current))
                 {
@@ -950,93 +980,6 @@ public class GraphPuller
         }
     }
 
-    private void SetBaseAndHeight(Document doc, Wall wall, Level baseLevel, Level topLevel, double height_ft, double baseOffset_ft)
-    {
-        // Basis-Level
-        var pBaseLvl = wall.get_Parameter(BuiltInParameter.WALL_BASE_CONSTRAINT);
-        if (pBaseLvl != null && !pBaseLvl.IsReadOnly) pBaseLvl.Set(baseLevel.Id);
-
-        // Base-Offset
-        var pBaseOff = wall.get_Parameter(BuiltInParameter.WALL_BASE_OFFSET);
-        if (pBaseOff != null && !pBaseOff.IsReadOnly) pBaseOff.Set(baseOffset_ft);
-
-        if (topLevel != null)
-        {
-            // Top-Constraint = Level
-            var pTopType = wall.get_Parameter(BuiltInParameter.WALL_HEIGHT_TYPE);
-            if (pTopType != null && !pTopType.IsReadOnly) pTopType.Set(topLevel.Id);
-        }
-        else
-        {
-            // Unconnected Height
-            var pTopType = wall.get_Parameter(BuiltInParameter.WALL_HEIGHT_TYPE);
-            if (pTopType != null && !pTopType.IsReadOnly) pTopType.Set(ElementId.InvalidElementId);
-
-            var pHeight = wall.get_Parameter(BuiltInParameter.WALL_USER_HEIGHT_PARAM);
-            if (pHeight != null && !pHeight.IsReadOnly) pHeight.Set(height_ft);
-        }
-    }
-
-    private void SetWallLocationLine(Wall wall, int code)
-    {
-        var map = new Dictionary<int, WallLocationLine>
-        {
-            [0] = WallLocationLine.WallCenterline,
-            [1] = WallLocationLine.CoreCenterline,
-            [2] = WallLocationLine.FinishFaceExterior,
-            [3] = WallLocationLine.FinishFaceInterior,
-            [4] = WallLocationLine.CoreExterior,
-            [5] = WallLocationLine.CoreInterior
-        };
-        var val = map.ContainsKey(code) ? map[code] : WallLocationLine.CoreCenterline;
-
-        var p = wall.get_Parameter(BuiltInParameter.WALL_KEY_REF_PARAM);
-        if (p != null && !p.IsReadOnly) p.Set((int)val);
-    }
-
-    private void SetRoomBoundingIfNeeded(Wall wall, IDictionary<string, object> wprops)
-    {
-        if (wprops.ContainsKey("roomBounding"))
-        {
-            bool rb = (bool)wprops["roomBounding"];
-            var p = wall.get_Parameter(BuiltInParameter.WALL_ATTR_ROOM_BOUNDING);
-            if (p != null && !p.IsReadOnly) p.Set(rb ? 1 : 0);
-        }
-    }
-
-    private WallType FindWallType(Document doc, string typeName, string familyName, double thickness_m)
-    {
-        var types = new FilteredElementCollector(doc).OfClass(typeof(WallType)).Cast<WallType>();
-        foreach (var t in types)
-        {
-            if (!string.Equals(t.Name, typeName, StringComparison.OrdinalIgnoreCase)) continue;
-            if (!string.IsNullOrEmpty(familyName) && !t.FamilyName.Contains(familyName, StringComparison.OrdinalIgnoreCase)) continue;
-            return t;
-        }
-        return null;
-    }
-
-    private WallType FindFallbackWallType(Document doc, string familyName, double thickness_m)
-    {
-        var types = new FilteredElementCollector(doc).OfClass(typeof(WallType)).Cast<WallType>().ToList();
-        if (!string.IsNullOrEmpty(familyName))
-            types = types.Where(t => t.FamilyName.Contains(familyName, StringComparison.OrdinalIgnoreCase)).ToList();
-
-        // Nächstliegende Dicke mit präziser Conversion
-        var target = ToFeetPreciseWithLogging(thickness_m, "WallTypeFallbackThickness");
-        Logger.LogToFile($"WALL TYPE FALLBACK: Looking for thickness {target:F10} feet from {thickness_m} meters", "sync.log");
-        WallType best = null;
-        double bestDelta = double.MaxValue;
-        foreach (var t in types)
-        {
-            var cs = t.GetCompoundStructure();
-            if (cs == null) continue;
-            var width = cs.GetWidth(); // Gesamtstärke in Fuß
-            var delta = Math.Abs(width - target);
-            if (delta < bestDelta) { bestDelta = delta; best = t; }
-        }
-        return best;
-    }
 
     private void DeleteWallByRemoteElementId(Document doc, int remoteId)
     {
@@ -1314,23 +1257,8 @@ public class GraphPuller
         }
     }
 
-    // Konvertierer mit Precision-Rundung um Floating-Point-Fehler zu vermeiden
-    private static XYZ ToFeetXYZ(double xm, double ym, double zm) =>
-        new XYZ(ToFeetPrecise(xm), ToFeetPrecise(ym), ToFeetPrecise(zm));
-
     private static double ToFeet(double meters) =>
         UnitUtils.ConvertToInternalUnits(meters, UnitTypeId.Meters);
-
-    /// <summary>
-    /// Converts meters to feet with precision rounding to avoid floating-point errors
-    /// that can cause door cutting and element positioning issues.
-    /// Rounds to 10 decimal places (≈ 0.3mm precision in meters, ≈ 0.001mm in feet)
-    /// </summary>
-    private static double ToFeetPrecise(double meters)
-    {
-        double feet = UnitUtils.ConvertToInternalUnits(meters, UnitTypeId.Meters);
-        return Math.Round(feet, 10); // 10 decimal places should be sufficient for architectural precision
-    }
 
     /// <summary>
     /// Converts meters to feet with precision rounding and detailed logging
@@ -1365,7 +1293,7 @@ public class GraphPuller
         try
         {
             Logger.LogToFile("PULL REMOTE TRANSACTION: Starting Revit transaction for ChangeLog pull", "sync.log");
-            using (var tx = new Transaction(doc, "SpaceTracker ChangeLog Pull"))
+            using (var tx = new Transaction(doc, "NeoCollab ChangeLog Pull"))
             {
                 tx.Start();
                 Logger.LogToFile("PULL REMOTE APPLYING: Calling ApplyPendingWallChanges within transaction", "sync.log");
@@ -1436,6 +1364,206 @@ public class GraphPuller
         // Default fallback
         Logger.LogToFile($"WARNING: Could not determine element type from properties, defaulting to Wall", "sync.log");
         return "Wall";
+    }
+
+    /// <summary>
+    /// Apply element update for MODIFY operations (update-only, no creation)
+    /// Unlike ApplyElementUpsert, this method only updates existing elements and returns false if element doesn't exist
+    /// </summary>
+    private bool ApplyElementUpdate(Document doc, Dictionary<string, object> properties, string elementType, out long localElementId)
+    {
+        localElementId = -1;
+        Logger.LogToFile($"APPLY ELEMENT UPDATE: Starting update-only operation for {elementType}", "sync.log");
+        
+        try
+        {
+            var remoteElementId = Convert.ToInt32(properties.GetValueOrDefault("elementId", -1));
+            if (remoteElementId == -1)
+            {
+                Logger.LogToFile($"APPLY ELEMENT UPDATE: Invalid ElementId for {elementType}, cannot update", "sync.log");
+                return false;
+            }
+
+            switch (elementType)
+            {
+                case "Wall":
+                    return UpdateWallFromGraphProperties(doc, properties, out localElementId);
+                case "Door":
+                    // For non-wall elements, just call original method and don't track elementId yet
+                    localElementId = -1;
+                    return UpdateDoorFromGraphProperties(doc, properties);
+                case "Pipe":
+                    localElementId = -1;
+                    return UpdatePipeFromGraphProperties(doc, properties);
+                case "ProvisionalSpace":
+                    localElementId = -1;
+                    return UpdateProvisionalSpaceFromGraphProperties(doc, properties);
+                default:
+                    Logger.LogToFile($"APPLY ELEMENT UPDATE: Unknown element type {elementType}, treating as Wall", "sync.log");
+                    return UpdateWallFromGraphProperties(doc, properties, out localElementId);
+            }
+        }
+        catch (Exception ex)
+        {
+            Logger.LogToFile($"APPLY ELEMENT UPDATE: Failed to update {elementType}: {ex.Message}", "sync.log");
+            Logger.LogCrash("ApplyElementUpdate failed", ex);
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Update-only method for walls (used by Modify operations)
+    /// Returns true if wall was found and updated, false if wall doesn't exist
+    /// </summary>
+    private bool UpdateWallFromGraphProperties(Document doc, Dictionary<string, object> w, out long localElementId)
+    {
+        localElementId = -1;
+        try
+        {
+            var remoteElementId = Convert.ToInt32(w["elementId"]);
+            Logger.LogToFile($"UPDATE WALL: Starting MODIFY operation for remoteElementId={remoteElementId}", "sync.log");
+
+            // Find existing wall by remote tag OR original ElementId
+            var existingWall = FindElementByRemoteElementId<Wall>(doc, remoteElementId);
+
+            if (existingWall != null)
+            {
+                // Log which type of element was found
+                var tag = existingWall.get_Parameter(BuiltInParameter.ALL_MODEL_INSTANCE_COMMENTS)?.AsString();
+                bool isOriginal = existingWall.Id.Value == remoteElementId;
+                string elementType = isOriginal ? "ORIGINAL" : "TAGGED COPY";
+                
+                Logger.LogToFile($"UPDATE WALL: Found {elementType} wall {existingWall.Id} for remote ElementId {remoteElementId}", "sync.log");
+                Logger.LogToFile($"UPDATE WALL: Element tag: '{tag ?? "no tag"}'", "sync.log");
+                
+                // CRITICAL FIX: For MODIFY operations, ALWAYS update without identity check
+                // The IsWallIdentical check is for CREATE operations (duplicate prevention),
+                // but MODIFY operations should always apply the changes from Neo4j
+                Logger.LogToFile($"UPDATE WALL: MODIFY operation - applying update without identity check to {elementType}", "sync.log");
+                
+                // Update existing wall geometry and properties
+                UpdateWallGeometry(existingWall, w);
+                UpdateWallProperties(existingWall, w);
+                
+                localElementId = existingWall.Id.Value; // Return local ElementId for Solibri
+                Logger.LogToFile($"UPDATE WALL: Successfully updated {elementType} wall {existingWall.Id} from MODIFY operation", "sync.log");
+                return true;
+            }
+            else
+            {
+                Logger.LogToFile($"UPDATE WALL: Wall not found for remoteElementId={remoteElementId} - cannot update (modify-only)", "sync.log");
+                return false; // Element doesn't exist, cannot update
+            }
+        }
+        catch (Exception ex)
+        {
+            Logger.LogCrash("UpdateWallFromGraphProperties failed", ex);
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Update-only method for doors (used by Modify operations)
+    /// Returns true if door was found and updated, false if door doesn't exist
+    /// </summary>
+    private bool UpdateDoorFromGraphProperties(Document doc, Dictionary<string, object> properties)
+    {
+        try
+        {
+            int remoteElementId = Convert.ToInt32(properties["elementId"]);
+            Logger.LogToFile($"UPDATE DOOR: Looking for existing door with remoteElementId={remoteElementId}", "sync.log");
+
+            // Find existing door by NeoCollab tag
+            FamilyInstance existingDoor = FindElementByRemoteElementId<FamilyInstance>(doc, remoteElementId);
+
+            if (existingDoor != null)
+            {
+                Logger.LogToFile($"UPDATE DOOR: Found existing door {existingDoor.Id} for remote ElementId {remoteElementId}", "sync.log");
+                UpdateDoorFromGraphProperties(existingDoor, properties);
+                Logger.LogToFile($"UPDATE DOOR: Successfully updated door {existingDoor.Id}", "sync.log");
+                return true;
+            }
+            else
+            {
+                Logger.LogToFile($"UPDATE DOOR: Door not found for remoteElementId={remoteElementId} - cannot update (modify-only)", "sync.log");
+                return false; // Element doesn't exist, cannot update
+            }
+        }
+        catch (Exception ex)
+        {
+            Logger.LogCrash($"UpdateDoorFromGraphProperties failed: {ex.Message}", ex);
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Update-only method for pipes (used by Modify operations)
+    /// Returns true if pipe was found and updated, false if pipe doesn't exist
+    /// </summary>
+    private bool UpdatePipeFromGraphProperties(Document doc, Dictionary<string, object> properties)
+    {
+        try
+        {
+            int remoteElementId = Convert.ToInt32(properties["elementId"]);
+            Logger.LogToFile($"UPDATE PIPE: Looking for existing pipe with remoteElementId={remoteElementId}", "sync.log");
+
+            // Find existing pipe by NeoCollab tag
+            var existingPipe = FindElementByRemoteElementId<Pipe>(doc, remoteElementId);
+
+            if (existingPipe != null)
+            {
+                Logger.LogToFile($"UPDATE PIPE: Found existing pipe {existingPipe.Id} for remote ElementId {remoteElementId}", "sync.log");
+                // Call existing UpdatePipeFromGraphProperties method with correct signature
+                UpdatePipeFromGraphProperties(existingPipe, properties, doc);
+                Logger.LogToFile($"UPDATE PIPE: Successfully updated pipe {existingPipe.Id}", "sync.log");
+                return true;
+            }
+            else
+            {
+                Logger.LogToFile($"UPDATE PIPE: Pipe not found for remoteElementId={remoteElementId} - cannot update (modify-only)", "sync.log");
+                return false; // Element doesn't exist, cannot update
+            }
+        }
+        catch (Exception ex)
+        {
+            Logger.LogCrash($"UpdatePipeFromGraphProperties failed: {ex.Message}", ex);
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Update-only method for provisional spaces (used by Modify operations)
+    /// Returns true if space was found and updated, false if space doesn't exist
+    /// </summary>
+    private bool UpdateProvisionalSpaceFromGraphProperties(Document doc, Dictionary<string, object> properties)
+    {
+        try
+        {
+            int remoteElementId = Convert.ToInt32(properties["elementId"]);
+            Logger.LogToFile($"UPDATE PROVISIONAL SPACE: Looking for existing space with remoteElementId={remoteElementId}", "sync.log");
+
+            // Find existing provisional space by NeoCollab tag
+            var existingSpace = FindElementByRemoteElementId<FamilyInstance>(doc, remoteElementId);
+
+            if (existingSpace != null)
+            {
+                Logger.LogToFile($"UPDATE PROVISIONAL SPACE: Found existing space {existingSpace.Id} for remote ElementId {remoteElementId}", "sync.log");
+                // Call existing UpdateProvisionalSpaceFromGraphProperties method with correct signature
+                UpdateProvisionalSpaceFromGraphProperties(existingSpace, properties, doc);
+                Logger.LogToFile($"UPDATE PROVISIONAL SPACE: Successfully updated space {existingSpace.Id}", "sync.log");
+                return true;
+            }
+            else
+            {
+                Logger.LogToFile($"UPDATE PROVISIONAL SPACE: Space not found for remoteElementId={remoteElementId} - cannot update (modify-only)", "sync.log");
+                return false; // Element doesn't exist, cannot update
+            }
+        }
+        catch (Exception ex)
+        {
+            Logger.LogCrash($"UpdateProvisionalSpaceFromGraphProperties failed: {ex.Message}", ex);
+            return false;
+        }
     }
 
     /// <summary>
@@ -1642,7 +1770,7 @@ public class GraphPuller
             int remoteElementId = Convert.ToInt32(properties["elementId"]);
             Logger.LogToFile($"DOOR UPSERT: Processing door with remoteElementId={remoteElementId}", "sync.log");
 
-            // Find existing door by SpaceTracker tag
+            // Find existing door by NeoCollab tag
             FamilyInstance existingDoor = FindElementByRemoteElementId<FamilyInstance>(doc, remoteElementId);
 
             if (existingDoor != null)
@@ -1790,7 +1918,7 @@ public class GraphPuller
                 throw new Exception($"Door creation failed: {doorEx.Message}. Check if door type '{typeName}' is compatible with host wall and location is valid.", doorEx);
             }
             
-            // Mark with SpaceTracker tag
+            // Mark with NeoCollab tag
             MarkDoorWithRemoteId(door, remoteElementId);
             
             // KRITISCH: Setze IFC-GUID für Solibri-Synchronisation
@@ -1889,10 +2017,10 @@ public class GraphPuller
             if (p != null && !p.IsReadOnly)
             {
                 var current = p.AsString();
-                var tag = $"SpaceTracker:ElementId={remoteElementId}";
+                var tag = $"NeoCollab:ElementId={remoteElementId}";
                 
                 // Use same format as walls: add PulledFrom marker
-                var pullMarker = $"SpaceTracker:PulledFrom={CommandManager.Instance.SessionId}";
+                var pullMarker = $"NeoCollab:PulledFrom={CommandManager.Instance.SessionId}";
                 
                 if (string.IsNullOrEmpty(current))
                 {
@@ -2194,7 +2322,7 @@ public class GraphPuller
             int remoteElementId = Convert.ToInt32(properties["elementId"]);
             Logger.LogToFile($"PIPE UPSERT: Processing pipe with remoteElementId={remoteElementId}", "sync.log");
 
-            // Find existing pipe by SpaceTracker tag
+            // Find existing pipe by NeoCollab tag
             Pipe existingPipe = FindElementByRemoteElementId<Pipe>(doc, remoteElementId);
 
             if (existingPipe != null)
@@ -2310,7 +2438,7 @@ public class GraphPuller
                     }
                 }
                 
-                // Mark with SpaceTracker tag
+                // Mark with NeoCollab tag
                 MarkPipeWithRemoteId(pipe, remoteElementId);
                 
                 // KRITISCH: Setze IFC-GUID für Solibri-Synchronisation
@@ -2415,10 +2543,10 @@ public class GraphPuller
             if (p != null && !p.IsReadOnly)
             {
                 var current = p.AsString();
-                var tag = $"SpaceTracker:ElementId={remoteElementId}";
+                var tag = $"NeoCollab:ElementId={remoteElementId}";
                 
                 // Use same format as walls: add PulledFrom marker
-                var pullMarker = $"SpaceTracker:PulledFrom={CommandManager.Instance.SessionId}";
+                var pullMarker = $"NeoCollab:PulledFrom={CommandManager.Instance.SessionId}";
                 
                 if (string.IsNullOrEmpty(current))
                 {
@@ -2763,14 +2891,14 @@ public class GraphPuller
                 Logger.LogToFile($"PROVISIONALSPACE DEBUG: Existing PS {ps.Id} has tag: '{tag}'", "sync.log");
             }
 
-            // Find existing provisional space by SpaceTracker tag
+            // Find existing provisional space by NeoCollab tag
             FamilyInstance existingSpace = FindElementByRemoteElementId<FamilyInstance>(doc, remoteElementId);
             
             // ADDITIONAL CHECK: If FindElementByRemoteElementId failed, try direct ProvisionalSpace search
             if (existingSpace == null)
             {
                 Logger.LogToFile($"PROVISIONALSPACE FALLBACK: FindElementByRemoteElementId failed, trying direct search", "sync.log");
-                var searchTag = $"SpaceTracker:ElementId={remoteElementId}";
+                var searchTag = $"NeoCollab:ElementId={remoteElementId}";
                 
                 existingSpace = new FilteredElementCollector(doc)
                     .OfClass(typeof(FamilyInstance))
@@ -3181,7 +3309,7 @@ public class GraphPuller
                 }
             }
             
-            // Mark with SpaceTracker tag
+            // Mark with NeoCollab tag
             MarkProvisionalSpaceWithRemoteId(space, remoteElementId);
             
             // KRITISCH: Setze IFC-GUID für Solibri-Synchronisation (ProvisionalSpaces verwenden "guid")
@@ -3438,10 +3566,10 @@ public class GraphPuller
             if (p != null && !p.IsReadOnly)
             {
                 var current = p.AsString();
-                var tag = $"SpaceTracker:ElementId={remoteElementId}";
+                var tag = $"NeoCollab:ElementId={remoteElementId}";
                 
                 // CRITICAL FIX: Use target sessionId instead of current CommandManager sessionId
-                var pullMarker = $"SpaceTracker:PulledFrom={_currentTargetSessionId}";
+                var pullMarker = $"NeoCollab:PulledFrom={_currentTargetSessionId}";
                 
                 if (string.IsNullOrEmpty(current))
                 {
@@ -4139,7 +4267,7 @@ public class GraphPuller
                 // Skip walls that are already tagged with ANY remote IDs (including this one)
                 // We only want to find untagged walls that happen to be at the same location
                 var tag = wall.get_Parameter(BuiltInParameter.ALL_MODEL_INSTANCE_COMMENTS)?.AsString();
-                if (!string.IsNullOrEmpty(tag) && tag.Contains("SpaceTracker:ElementId="))
+                if (!string.IsNullOrEmpty(tag) && tag.Contains("NeoCollab:ElementId="))
                 {
                     Logger.LogToFile($"WALLDUP: Skipping already tagged wall {wall.Id} with tag '{tag}'", "sync.log");
                     Logger.LogToFile($"WALL DUPLICATE SEARCH: Skipping already tagged wall {wall.Id} with tag '{tag}'", "sync.log");

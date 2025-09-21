@@ -9,12 +9,12 @@ using Neo4j.Driver;
 using System.Collections.Generic;
 using System.Collections.Concurrent;
 using System.Threading;
-using SpaceTracker;
+using NeoCollab;
 using System.Text.RegularExpressions;
 using System.Linq;
 
 
-namespace SpaceTracker
+namespace NeoCollab
 {
     public class CommandManager
     {
@@ -194,7 +194,7 @@ namespace SpaceTracker
             {
                 var dir = System.IO.Path.Combine(
                     Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-                    "SpaceTracker");
+                    "NeoCollab");
                 System.IO.Directory.CreateDirectory(dir);
 
                 var file = System.IO.Path.Combine(dir, $"last_sync_{SessionId}.txt");
@@ -219,7 +219,7 @@ namespace SpaceTracker
             {
                 var dir = System.IO.Path.Combine(
                    Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-                    "SpaceTracker");
+                    "NeoCollab");
 
                 var sessionFile = System.IO.Path.Combine(dir, $"last_sync_{SessionId}.txt");
                 var globalFile = System.IO.Path.Combine(dir, "last_sync.txt");
@@ -236,6 +236,25 @@ namespace SpaceTracker
             catch { }
 
             return DateTime.MinValue;
+        }
+
+        /// <summary>
+        /// Triggers the OnNeo4jOperationsCompleted event manually.
+        /// Used by GraphPuller to notify Solibri after pull operations.
+        /// </summary>
+        public static void TriggerNeo4jOperationsCompleted(Document doc, List<long> changedElementIds, List<long> deletedElementIds)
+        {
+            try
+            {
+                Logger.LogToFile($"MANUAL NEO4J COMPLETION: Triggering OnNeo4jOperationsCompleted manually with {changedElementIds.Count} changed and {deletedElementIds.Count} deleted element IDs", "sync.log");
+                OnNeo4jOperationsCompleted?.Invoke(doc, changedElementIds, deletedElementIds);
+                Logger.LogToFile($"MANUAL NEO4J COMPLETION: Successfully triggered OnNeo4jOperationsCompleted event", "sync.log");
+            }
+            catch (Exception ex)
+            {
+                Logger.LogToFile($"MANUAL NEO4J COMPLETION ERROR: Failed to trigger OnNeo4jOperationsCompleted: {ex.Message}", "sync.log");
+                Logger.LogCrash("Manual Neo4j completion trigger failed", ex);
+            }
         }
 
     }

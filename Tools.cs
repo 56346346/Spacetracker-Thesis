@@ -7,7 +7,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Debug;
 using System.Runtime.Versioning;
 
-namespace SpaceTracker
+namespace NeoCollab
 {
     #region Enums and Data Classes
 

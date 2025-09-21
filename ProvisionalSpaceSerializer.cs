@@ -3,9 +3,9 @@ using System;
 using System.Collections.Generic;
 using System.Runtime.Versioning;
 using System.Diagnostics;
-using static SpaceTracker.ParameterUtils;
+using static NeoCollab.ParameterUtils;
 
-namespace SpaceTracker;
+namespace NeoCollab;
 
 [SupportedOSPlatform("windows")]
 public static class ProvisionalSpaceSerializer

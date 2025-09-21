@@ -3,7 +3,7 @@ using System.Collections.Generic;
 using Autodesk.Revit.DB;
 using System.Linq;
 
-namespace SpaceTracker
+namespace NeoCollab
 {
     public class Session
     {
